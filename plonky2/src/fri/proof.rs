@@ -361,12 +361,22 @@ impl<F: RichField + Extendable<D>, H: Hasher<F>, const D: usize> CompressedFriPr
 }
 
 #[derive(Debug)]
+pub struct AffineFriChallenges<T> {
+    /// One (theta, u, nu) triple per initial batching level.
+    pub batch: Vec<[T; 3]>,
+    /// One (theta, u, nu) triple per binary level of each reduction.
+    pub folds: Vec<Vec<[T; 3]>>,
+}
+
+#[derive(Debug)]
 pub struct FriChallenges<F: RichField + Extendable<D>, const D: usize> {
     // Scaling factor to combine polynomials.
     pub fri_alpha: F::Extension,
 
     // Betas used in the FRI commit phase reductions.
     pub fri_betas: Vec<F::Extension>,
+
+    pub affine: Option<AffineFriChallenges<F::Extension>>,
 
     pub fri_pow_response: F,
 
@@ -378,6 +388,7 @@ pub struct FriChallenges<F: RichField + Extendable<D>, const D: usize> {
 pub struct FriChallengesTarget<const D: usize> {
     pub fri_alpha: ExtensionTarget<D>,
     pub fri_betas: Vec<ExtensionTarget<D>>,
+    pub affine: Option<AffineFriChallenges<ExtensionTarget<D>>>,
     pub fri_pow_response: Target,
     pub fri_query_indices: Vec<Target>,
 }

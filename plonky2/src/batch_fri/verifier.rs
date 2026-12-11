@@ -33,6 +33,10 @@ pub fn verify_batch_fri_proof<
     proof: &FriProof<F, C::Hasher, D>,
     params: &FriParams,
 ) -> anyhow::Result<()> {
+    ensure!(
+        params.config.affine_batch_levels().is_none() && challenges.affine.is_none(),
+        "Batch FRI does not support the affine profile"
+    );
     validate_batch_fri_proof_shape::<F, C, D>(proof, instances, params)?;
 
     // Check PoW.

@@ -6,6 +6,7 @@ use hashbrown::HashSet;
 use super::circuit_builder::NUM_COINS_LOOKUP;
 use crate::field::extension::Extendable;
 use crate::field::polynomial::PolynomialCoeffs;
+use crate::fri::affine;
 use crate::fri::proof::{CompressedFriProof, FriChallenges, FriProof, FriProofTarget};
 use crate::fri::verifier::{compute_evaluation, fri_combine_initial, PrecomputedReducedOpenings};
 use crate::gadgets::polynomial::PolynomialCoeffsExtTarget;
@@ -23,6 +24,27 @@ use crate::plonk::proof::{
 };
 use crate::util::reverse_bits;
 
+fn uses_affine_fri<F: RichField + Extendable<D>, const D: usize>(
+    common: &CommonCircuitData<F, D>,
+) -> bool {
+    common.config.fri_config.affine_batch_levels().is_some()
+        || common.fri_params.config.affine_batch_levels().is_some()
+}
+
+fn valid_affine_registration<F: RichField + Extendable<D>, const D: usize>(
+    common: &CommonCircuitData<F, D>,
+) -> bool {
+    let params = &common.fri_params;
+    params.config == common.config.fri_config
+        && params.hiding == common.config.zero_knowledge
+        && common.affine_fri_batch_fits()
+        && params
+            .degree_bits
+            .checked_add(params.config.rate_bits)
+            .is_some_and(|bits| bits <= F::TWO_ADICITY)
+        && params.is_valid_affine_profile()
+}
+
 fn get_challenges<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
     public_inputs_hash: <<C as GenericConfig<D>>::InnerHasher as Hasher<F>>::Hash,
     wires_cap: &MerkleCap<F, C::Hasher>,
@@ -32,11 +54,31 @@ fn get_challenges<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, cons
     commit_phase_merkle_caps: &[MerkleCap<F, C::Hasher>],
     final_poly: &PolynomialCoeffs<F::Extension>,
     pow_witness: F,
+    query_count: usize,
     circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
     common_data: &CommonCircuitData<F, D>,
 ) -> anyhow::Result<ProofChallenges<F, D>> {
     let config = &common_data.config;
     let num_challenges = config.num_challenges;
+
+    if uses_affine_fri(common_data) {
+        anyhow::ensure!(
+            valid_affine_registration(common_data),
+            "inconsistent registered affine FRI parameters"
+        );
+        let params = &common_data.fri_params;
+        let cap_len = 1 << params.config.cap_height;
+        anyhow::ensure!(
+            commit_phase_merkle_caps.len() == params.reduction_arity_bits.len()
+                && final_poly.coeffs.len() == params.final_poly_len()
+                && query_count == params.config.num_query_rounds
+                && [wires_cap, plonk_zs_partial_products_cap, quotient_polys_cap]
+                    .into_iter()
+                    .chain(commit_phase_merkle_caps)
+                    .all(|cap| cap.0.len() == cap_len),
+            "invalid affine FRI proof shape"
+        );
+    }
 
     let mut challenger = Challenger::<F, C::Hasher>::new();
     let has_lookup = common_data.num_lookup_polys != 0;
@@ -125,7 +167,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                     commit_phase_merkle_caps,
                     final_poly,
                     pow_witness,
-                    ..
+                    query_round_proofs,
                 },
         } = &self.proof;
 
@@ -138,6 +180,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             commit_phase_merkle_caps,
             final_poly,
             *pow_witness,
+            query_round_proofs.len(),
             circuit_digest,
             common_data,
         )
@@ -164,7 +207,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                     commit_phase_merkle_caps,
                     final_poly,
                     pow_witness,
-                    ..
+                    query_round_proofs,
                 },
         } = &self.proof;
 
@@ -177,6 +220,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             commit_phase_merkle_caps,
             final_poly,
             *pow_witness,
+            query_round_proofs.indices.len(),
             circuit_digest,
             common_data,
         )
@@ -187,7 +231,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         &self,
         challenges: &ProofChallenges<F, D>,
         common_data: &CommonCircuitData<F, D>,
-    ) -> FriInferredElements<F, D> {
+    ) -> anyhow::Result<FriInferredElements<F, D>> {
         let ProofChallenges {
             plonk_zeta,
             fri_challenges:
@@ -195,6 +239,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                     fri_alpha,
                     fri_betas,
                     fri_query_indices,
+                    affine,
                     ..
                 },
             ..
@@ -203,28 +248,43 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         // Holds the indices that have already been seen at each reduction depth.
         let mut seen_indices_by_depth =
             vec![HashSet::new(); common_data.fri_params.reduction_arity_bits.len()];
-        let precomputed_reduced_evals = PrecomputedReducedOpenings::from_os_and_alpha(
-            &self.proof.openings.to_fri_openings(),
-            *fri_alpha,
-        );
+        let openings = self.proof.openings.to_fri_openings();
+        let precomputed_reduced_evals = affine
+            .is_none()
+            .then(|| PrecomputedReducedOpenings::from_os_and_alpha(&openings, *fri_alpha));
+        let instance = common_data.get_fri_instance(*plonk_zeta);
         let log_n = common_data.degree_bits() + common_data.config.fri_config.rate_bits;
         // Simulate the proof verification and collect the inferred elements.
         // The content of the loop is basically the same as the `fri_verifier_query_round` function.
         for &(mut x_index) in fri_query_indices {
             let mut subgroup_x = F::MULTIPLICATIVE_GROUP_GENERATOR
                 * F::primitive_root_of_unity(log_n).exp_u64(reverse_bits(x_index, log_n) as u64);
-            let mut old_eval = fri_combine_initial::<F, C, D>(
-                &common_data.get_fri_instance(*plonk_zeta),
-                &self
-                    .proof
-                    .opening_proof
-                    .query_round_proofs
-                    .initial_trees_proofs[&x_index],
-                *fri_alpha,
-                subgroup_x,
-                &precomputed_reduced_evals,
-                &common_data.fri_params,
-            );
+            let initial_proof = self
+                .proof
+                .opening_proof
+                .query_round_proofs
+                .initial_trees_proofs
+                .get(&x_index)
+                .ok_or_else(|| anyhow::anyhow!("missing compressed initial FRI proof"))?;
+            let mut old_eval = if let Some(affine) = affine {
+                affine::combine_initial::<F, C, D>(
+                    &instance,
+                    initial_proof,
+                    &openings,
+                    subgroup_x,
+                    &affine.batch,
+                    &common_data.fri_params,
+                )?
+            } else {
+                fri_combine_initial::<F, C, D>(
+                    &instance,
+                    initial_proof,
+                    *fri_alpha,
+                    subgroup_x,
+                    precomputed_reduced_evals.as_ref().unwrap(),
+                    &common_data.fri_params,
+                )
+            };
             for (i, &arity_bits) in common_data
                 .fri_params
                 .reduction_arity_bits
@@ -238,23 +298,41 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                 }
                 fri_inferred_elements.push(old_eval);
                 let arity = 1 << arity_bits;
-                let mut evals = self.proof.opening_proof.query_round_proofs.steps[i][&coset_index]
+                let mut evals = self
+                    .proof
+                    .opening_proof
+                    .query_round_proofs
+                    .steps
+                    .get(i)
+                    .and_then(|step| step.get(&coset_index))
+                    .ok_or_else(|| anyhow::anyhow!("missing compressed FRI reduction proof"))?
                     .evals
                     .clone();
                 let x_index_within_coset = x_index & (arity - 1);
+                anyhow::ensure!(evals.len() == arity - 1, "invalid compressed FRI block");
                 evals.insert(x_index_within_coset, old_eval);
-                old_eval = compute_evaluation(
-                    subgroup_x,
-                    x_index_within_coset,
-                    arity_bits,
-                    &evals,
-                    fri_betas[i],
-                );
+                old_eval = if let Some(affine) = affine {
+                    affine::compute_evaluation::<F, D>(
+                        subgroup_x,
+                        x_index_within_coset,
+                        arity_bits,
+                        &evals,
+                        &affine.folds[i],
+                    )
+                } else {
+                    compute_evaluation(
+                        subgroup_x,
+                        x_index_within_coset,
+                        arity_bits,
+                        &evals,
+                        fri_betas[i],
+                    )
+                };
                 subgroup_x = subgroup_x.exp_power_of_2(arity_bits);
                 x_index = coset_index;
             }
         }
-        FriInferredElements(fri_inferred_elements)
+        Ok(FriInferredElements(fri_inferred_elements))
     }
 }
 
@@ -269,6 +347,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         commit_phase_merkle_caps: &[MerkleCapTarget],
         final_poly: &PolynomialCoeffsExtTarget<D>,
         pow_witness: Target,
+        query_count: usize,
         inner_circuit_digest: HashOutTarget,
         inner_common_data: &CommonCircuitData<F, D>,
     ) -> ProofChallengesTarget<D>
@@ -277,6 +356,25 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     {
         let config = &inner_common_data.config;
         let num_challenges = config.num_challenges;
+
+        if uses_affine_fri(inner_common_data) {
+            assert!(
+                valid_affine_registration(inner_common_data),
+                "inconsistent registered affine FRI parameters"
+            );
+            let params = &inner_common_data.fri_params;
+            let cap_len = 1 << params.config.cap_height;
+            assert!(
+                commit_phase_merkle_caps.len() == params.reduction_arity_bits.len()
+                    && final_poly.0.len() == params.final_poly_len()
+                    && query_count == params.config.num_query_rounds
+                    && [wires_cap, plonk_zs_partial_products_cap, quotient_polys_cap]
+                        .into_iter()
+                        .chain(commit_phase_merkle_caps)
+                        .all(|cap| cap.0.len() == cap_len),
+                "invalid affine FRI proof target shape"
+            );
+        }
 
         let mut challenger = RecursiveChallenger::<F, C::Hasher, D>::new(self);
         let has_lookup = inner_common_data.num_lookup_polys != 0;
@@ -324,12 +422,12 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             plonk_alphas,
             plonk_deltas,
             plonk_zeta,
-            fri_challenges: challenger.fri_challenges(
+            fri_challenges: challenger.fri_challenges_fixed(
                 self,
                 commit_phase_merkle_caps,
                 final_poly,
                 pow_witness,
-                &inner_common_data.config.fri_config,
+                &inner_common_data.fri_params,
             ),
         }
     }
@@ -356,7 +454,7 @@ impl<const D: usize> ProofWithPublicInputsTarget<D> {
                     commit_phase_merkle_caps,
                     final_poly,
                     pow_witness,
-                    ..
+                    query_round_proofs,
                 },
         } = &self.proof;
 
@@ -369,6 +467,7 @@ impl<const D: usize> ProofWithPublicInputsTarget<D> {
             commit_phase_merkle_caps,
             final_poly,
             *pow_witness,
+            query_round_proofs.len(),
             inner_circuit_digest,
             inner_common_data,
         )

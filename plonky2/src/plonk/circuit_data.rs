@@ -109,6 +109,7 @@ impl CircuitConfig {
             zero_knowledge: false,
             max_quotient_degree_factor: 8,
             fri_config: FriConfig {
+                combiner: crate::fri::FriCombiner::Powers,
                 rate_bits: 3,
                 cap_height: 4,
                 proof_of_work_bits: 16,
@@ -525,6 +526,36 @@ impl<F: RichField + Extendable<D>, const D: usize> CommonCircuitData<F, D> {
     pub const fn next_lookup_range(&self, i: usize) -> Range<usize> {
         self.num_zs_partial_products_polys() + i * self.num_lookup_polys
             ..self.num_zs_partial_products_polys() + i * self.num_lookup_polys + 2
+    }
+
+    /// Checks the affine batch capacity against the two batches in
+    /// `get_fri_instance`, without allocating their polynomial indices.
+    pub(crate) fn affine_fri_batch_fits(&self) -> bool {
+        let Some(levels) = self.config.fri_config.affine_batch_levels() else {
+            return true;
+        };
+        let Some(capacity) = u32::try_from(levels)
+            .ok()
+            .and_then(|bits| 1usize.checked_shl(bits))
+        else {
+            return false;
+        };
+        let claim_count = || -> Option<usize> {
+            // Both points open Z and the lookup polynomials. Only zeta opens
+            // the other polynomials, including the permutation partial products.
+            let per_challenge = self
+                .num_lookup_polys
+                .checked_mul(2)?
+                .checked_add(2)?
+                .checked_add(self.num_partial_products)?
+                .checked_add(self.quotient_degree_factor)?;
+            per_challenge
+                .checked_mul(self.config.num_challenges)?
+                .checked_add(self.num_constants)?
+                .checked_add(self.config.num_routed_wires)?
+                .checked_add(self.config.num_wires)
+        };
+        claim_count().is_some_and(|count| count <= capacity)
     }
 
     pub(crate) fn get_fri_instance(&self, zeta: F::Extension) -> FriInstanceInfo<F, D> {

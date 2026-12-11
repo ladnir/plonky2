@@ -24,6 +24,7 @@ anyhow = { workspace = true }
 hashbrown = { workspace = true }
 itertools = { workspace = true }
 keccak-hash = { version = "0.8.0", default-features = false }
+tiny-keccak = { version = "2.0", features = ["keccak"] }
 log = { workspace = true }
 num = { workspace = true }
 rand = { workspace = true }
@@ -59,6 +60,14 @@ jemallocator = "0.5.0"
 [[bin]]
 name = "generate_constants"
 required-features = ["rand_chacha"]
+
+[[example]]
+name = "terminal_zk_smoke"
+required-features = ["std"]
+
+[[example]]
+name = "inner_retune_probe"
+required-features = ["std"]
 
 [[bench]]
 name = "field_arithmetic"

@@ -54,6 +54,7 @@ impl StarkConfig {
             security_bits: 100,
             num_challenges: 2,
             fri_config: FriConfig {
+                combiner: plonky2::fri::FriCombiner::Powers,
                 rate_bits: 1,
                 cap_height: 4,
                 proof_of_work_bits: 16,
@@ -140,6 +141,7 @@ mod tests {
             100,
             2,
             FriConfig {
+                combiner: plonky2::fri::FriCombiner::Powers,
                 rate_bits: 3,
                 cap_height: 4,
                 proof_of_work_bits: 16,
@@ -159,6 +161,7 @@ mod tests {
             100,
             2,
             FriConfig {
+                combiner: plonky2::fri::FriCombiner::Powers,
                 rate_bits: 1,
                 cap_height: 4,
                 proof_of_work_bits: 16,

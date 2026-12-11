@@ -147,6 +147,8 @@ pub struct CircuitBuilder<F: RichField + Extendable<D>, const D: usize> {
     /// Defaults to the empty vector.
     domain_separator: Option<Vec<F>>,
 
+    terminal_zk_mask_rows: bool,
+
     /// The types of gates used in this circuit.
     gates: HashSet<GateRef<F, D>>,
 
@@ -211,6 +213,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         let builder = CircuitBuilder {
             config,
             domain_separator: None,
+            terminal_zk_mask_rows: false,
             gates: HashSet::new(),
             gate_instances: Vec::new(),
             public_inputs: Vec::new(),
@@ -267,6 +270,15 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     /// Outputs the number of gates in this circuit.
     pub fn num_gates(&self) -> usize {
         self.gate_instances.len()
+    }
+
+    /// Read-only counts of distinct constant targets and existing routed slots.
+    /// This does not insert gates or allocate preprocessing data.
+    pub fn constant_target_counts(&self) -> (usize, usize) {
+        (
+            self.constants_to_targets.len(),
+            self.constant_generators.len(),
+        )
     }
 
     /// Registers the given target as a public input.
@@ -866,14 +878,14 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     fn num_blinding_gates(&self, degree_estimate: usize) -> (usize, usize) {
         let degree_bits_estimate = log2_strict(degree_estimate);
         let fri_queries = self.config.fri_config.num_query_rounds;
-        let arities: Vec<usize> = self
-            .fri_params(degree_bits_estimate)
+        let fri_params = self.fri_params(degree_bits_estimate);
+        let arities: Vec<usize> = fri_params
             .reduction_arity_bits
             .iter()
             .map(|x| 1 << x)
             .collect();
         let total_fri_folding_points: usize = arities.iter().map(|x| x - 1).sum::<usize>();
-        let final_poly_coeffs: usize = degree_estimate / arities.iter().product::<usize>();
+        let final_poly_coeffs = fri_params.final_poly_len();
         let fri_openings = fri_queries * (1 + D * total_fri_folding_points + D * final_poly_coeffs);
 
         // We add D for openings at zeta.
@@ -887,7 +899,12 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     /// The number of polynomial values that will be revealed per opening, both for the "regular"
     /// polynomials (which are opened at only one location) and for the Z polynomials (which are
     /// opened at two).
-    fn blinding_counts(&self) -> (usize, usize) {
+    fn blinding_counts(&self) -> (usize, usize, Option<usize>) {
+        if self.config.fri_config.affine_batch_levels().is_some() {
+            let (regular, z, degree) = self.affine_blinding_counts();
+            return (regular, z, Some(degree));
+        }
+
         let num_gates = self.gate_instances.len();
         let mut degree_estimate = 1 << log2_ceil(num_gates);
 
@@ -900,7 +917,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             let total_blinding_count = regular_poly_openings + 2 * z_openings;
 
             if num_gates + total_blinding_count <= degree_estimate {
-                return (regular_poly_openings, z_openings);
+                return (regular_poly_openings, z_openings, None);
             }
 
             // The blinding gates do not fit within our estimated degree; increase our estimate.
@@ -908,8 +925,96 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         }
     }
 
+    fn affine_blinding_counts(&self) -> (usize, usize, usize) {
+        let config = &self.config.fri_config;
+        let num_gates = self.gate_instances.len();
+        let fft_extra_bits = config
+            .rate_bits
+            .max(log2_ceil(self.config.max_quotient_degree_factor));
+        let max_degree_bits = F::TWO_ADICITY
+            .min(usize::BITS as usize - 1)
+            .checked_sub(fft_extra_bits)
+            .expect("Affine FRI domain exceeds field size");
+
+        for degree_bits in log2_ceil(num_gates)..=max_degree_bits {
+            let Some(params) = config.checked_affine_fri_params(degree_bits, true) else {
+                continue;
+            };
+            let disclosed_fold_values: usize = params
+                .reduction_arity_bits
+                .iter()
+                .map(|&bits| (1 << bits) - 1)
+                .sum();
+            let fri_openings = disclosed_fold_values
+                .checked_add(params.final_poly_len())
+                .and_then(|values| values.checked_mul(D))
+                .and_then(|values| values.checked_add(1))
+                .and_then(|values| values.checked_mul(config.num_query_rounds))
+                .expect("Affine FRI blinding count overflow");
+            let regular = fri_openings
+                .checked_add(D)
+                .expect("Affine FRI blinding count overflow");
+            let z = regular
+                .checked_add(D)
+                .expect("Affine FRI blinding count overflow");
+            let row_count = z
+                .checked_mul(2)
+                .and_then(|rows| rows.checked_add(regular))
+                .and_then(|rows| rows.checked_add(num_gates))
+                .expect("Affine FRI blinding row count overflow");
+            let degree = 1 << degree_bits;
+            if row_count <= degree {
+                return (regular, z, degree);
+            }
+        }
+        panic!("Affine FRI blinding does not fit within the field's FFT domain");
+    }
+
+    /// Adds the fixed mask rows for the separate terminal ZK proof protocol.
+    ///
+    /// Use this with the terminal prover and verifier. This option requires stock
+    /// blinding to be disabled and does not change the stock proof format.
+    pub fn enable_terminal_zk_mask_rows(&mut self) {
+        self.terminal_zk_mask_rows = true;
+    }
+
+    fn add_terminal_zk_mask_rows(&mut self) {
+        assert!(
+            D == 2
+                && !self.config.zero_knowledge
+                && self.config.num_wires == 135
+                && self.config.num_routed_wires == 37
+                && self.config.num_challenges == 2
+                && self.config.max_quotient_degree_factor == 8
+                && self.luts.is_empty(),
+            "Unsupported terminal ZK circuit configuration"
+        );
+
+        for _ in 0..32 {
+            let row = self.add_gate(NoopGate, vec![]);
+            for column in 0..self.config.num_wires {
+                self.add_simple_generator(RandomValueGenerator {
+                    target: Target::wire(row, column),
+                });
+            }
+        }
+
+        for _ in 0..240 {
+            let first = self.add_gate(NoopGate, vec![]);
+            let second = self.add_gate(NoopGate, vec![]);
+            for column in 0..self.config.num_routed_wires {
+                let src = Target::wire(first, column);
+                let dst = Target::wire(second, column);
+                self.add_simple_generator(RandomValueGenerator { target: src });
+                self.connect(src, dst);
+            }
+        }
+    }
+
     fn blind_and_pad(&mut self) {
-        if self.config.zero_knowledge {
+        if self.terminal_zk_mask_rows {
+            self.add_terminal_zk_mask_rows();
+        } else if self.config.zero_knowledge {
             self.blind();
         }
 
@@ -919,7 +1024,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     }
 
     fn blind(&mut self) {
-        let (regular_poly_openings, z_openings) = self.blinding_counts();
+        let (regular_poly_openings, z_openings, affine_degree) = self.blinding_counts();
         info!(
             "Adding {} blinding terms for witness polynomials, and {}*2 for Z polynomials",
             regular_poly_openings, z_openings
@@ -963,6 +1068,14 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
                         column: w,
                     }),
                 );
+            }
+        }
+
+        // Adding another reduction can shrink the FRI tail and its blinding
+        // budget. Pad to the same degree whose budget the search accepted.
+        if let Some(degree) = affine_degree {
+            for _ in self.gate_instances.len()..degree {
+                self.add_gate(NoopGate, vec![]);
             }
         }
     }
@@ -1278,6 +1391,10 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             num_lookup_selectors,
             luts: self.luts,
         };
+        assert!(
+            common.affine_fri_batch_fits(),
+            "Affine FRI opening batch exceeds configured capacity"
+        );
 
         let mut success = true;
 
@@ -1344,5 +1461,35 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         // TODO: Can skip parts of this.
         let circuit_data = self.build::<C>();
         circuit_data.verifier_data()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CircuitBuilder, CircuitConfig, NoopGate};
+    use crate::field::goldilocks_field::GoldilocksField;
+    use crate::fri::reduction_strategies::FriReductionStrategy;
+    use crate::fri::FriCombiner;
+
+    #[test]
+    fn affine_blinding_pads_to_the_degree_used_for_its_budget() {
+        let mut config = CircuitConfig::standard_recursion_zk_config();
+        config.security_bits = 1;
+        config.fri_config.combiner = FriCombiner::Affine { batch_levels: 9 };
+        config.fri_config.num_query_rounds = 1;
+        config.fri_config.reduction_strategy = FriReductionStrategy::ConstantArityBits(2, 3);
+        let mut builder = CircuitBuilder::<GoldilocksField, 2>::new(config);
+        for _ in 0..8 {
+            builder.add_gate(NoopGate, vec![]);
+        }
+
+        // The 128-row budget requires 121 mask rows and does not fit.
+        // The 256-row budget needs only 109 rows after the extra fold.
+        let (regular, z, degree) = builder.affine_blinding_counts();
+        assert_eq!((regular, z, degree), (35, 37, 256));
+        assert!(8 + regular + 2 * z <= 128);
+        builder.blind_and_pad();
+        assert_eq!(builder.num_gates(), degree);
+        assert_eq!(builder.num_blinding_gates(degree), (regular, z));
     }
 }

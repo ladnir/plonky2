@@ -12,7 +12,7 @@ use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use crate::fri::proof::FriProof;
 use crate::fri::prover::fri_proof;
 use crate::fri::structure::{FriBatchInfo, FriInstanceInfo};
-use crate::fri::FriParams;
+use crate::fri::{affine, FriParams};
 use crate::hash::hash_types::RichField;
 use crate::hash::merkle_tree::MerkleTree;
 use crate::iop::challenger::Challenger;
@@ -183,6 +183,48 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         timing: &mut TimingTree,
     ) -> FriProof<F, C::Hasher, D> {
         assert!(D > 1, "Not implemented for D=1.");
+        if let Some(batch_levels) = fri_params.config.affine_batch_levels() {
+            assert!(
+                final_poly_coeff_len.is_none() && max_num_query_steps.is_none(),
+                "affine FRI does not support variable-degree padding"
+            );
+            let levels = challenger.affine_fri_levels::<D>(batch_levels);
+            let words = instance.batches.iter().flat_map(|batch| {
+                batch.polynomials.iter().map(move |poly| {
+                    (
+                        &oracles[poly.oracle_index].polynomials[poly.polynomial_index],
+                        batch.point,
+                    )
+                })
+            });
+            let mut coefficients = affine::batch_polynomial::<F, D>(words, &levels);
+            let initial_degree = fri_params.degree_schedule()[0];
+            assert!(
+                coefficients.len() <= initial_degree,
+                "affine FRI initial degree bound"
+            );
+            coefficients
+                .coeffs
+                .resize(initial_degree, F::Extension::ZERO);
+            let values = affine::evaluate_on_domain(
+                &coefficients,
+                fri_params.lde_size(),
+                F::coset_shift().into(),
+            );
+            return fri_proof::<F, C, D>(
+                &oracles
+                    .par_iter()
+                    .map(|oracle| &oracle.merkle_tree)
+                    .collect::<Vec<_>>(),
+                coefficients,
+                values,
+                challenger,
+                fri_params,
+                None,
+                None,
+                timing,
+            );
+        }
         let alpha = challenger.get_extension_challenge::<D>();
         let mut alpha = ReducingFactor::new(alpha);
 

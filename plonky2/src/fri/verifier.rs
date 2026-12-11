@@ -9,7 +9,7 @@ use crate::field::types::Field;
 use crate::fri::proof::{FriChallenges, FriInitialTreeProof, FriProof, FriQueryRound};
 use crate::fri::structure::{FriBatchInfo, FriInstanceInfo, FriOpenings};
 use crate::fri::validate_shape::validate_fri_proof_shape;
-use crate::fri::{FriConfig, FriParams};
+use crate::fri::{affine, FriConfig, FriParams};
 use crate::hash::hash_types::RichField;
 use crate::hash::merkle_proofs::verify_merkle_proof_to_cap;
 use crate::hash::merkle_tree::MerkleCap;
@@ -85,8 +85,40 @@ pub fn verify_fri_proof<
         "Number of query rounds does not match config."
     );
 
-    let precomputed_reduced_evals =
-        PrecomputedReducedOpenings::from_os_and_alpha(openings, challenges.fri_alpha);
+    ensure!(
+        challenges.fri_query_indices.len() == params.config.num_query_rounds,
+        "FRI query challenge count"
+    );
+    let precomputed_reduced_evals = match (params.config.affine_batch_levels(), &challenges.affine)
+    {
+        (Some(levels), Some(affine)) => {
+            ensure!(
+                affine.batch.len() == levels,
+                "affine FRI batch challenge count"
+            );
+            ensure!(
+                affine.folds.len() == params.reduction_arity_bits.len()
+                    && affine
+                        .folds
+                        .iter()
+                        .zip(&params.reduction_arity_bits)
+                        .all(|(group, &bits)| group.len() == bits),
+                "affine FRI fold challenge count"
+            );
+            None
+        }
+        (None, None) => {
+            ensure!(
+                challenges.fri_betas.len() == params.reduction_arity_bits.len(),
+                "FRI fold challenge count"
+            );
+            Some(PrecomputedReducedOpenings::from_os_and_alpha(
+                openings,
+                challenges.fri_alpha,
+            ))
+        }
+        _ => anyhow::bail!("FRI challenge combiner does not match registration"),
+    };
     for (&x_index, round_proof) in challenges
         .fri_query_indices
         .iter()
@@ -95,7 +127,8 @@ pub fn verify_fri_proof<
         fri_verifier_query_round::<F, C, D>(
             instance,
             challenges,
-            &precomputed_reduced_evals,
+            openings,
+            precomputed_reduced_evals.as_ref(),
             initial_merkle_caps,
             proof,
             x_index,
@@ -168,7 +201,8 @@ fn fri_verifier_query_round<
 >(
     instance: &FriInstanceInfo<F, D>,
     challenges: &FriChallenges<F, D>,
-    precomputed_reduced_evals: &PrecomputedReducedOpenings<F, D>,
+    openings: &FriOpenings<F, D>,
+    precomputed_reduced_evals: Option<&PrecomputedReducedOpenings<F, D>>,
     initial_merkle_caps: &[MerkleCap<F, C::Hasher>],
     proof: &FriProof<F, C::Hasher, D>,
     mut x_index: usize,
@@ -176,6 +210,7 @@ fn fri_verifier_query_round<
     round_proof: &FriQueryRound<F, C::Hasher, D>,
     params: &FriParams,
 ) -> Result<()> {
+    ensure!(x_index < n, "FRI query index exceeds domain");
     fri_verify_initial_proof::<F, C::Hasher>(
         x_index,
         &round_proof.initial_trees_proof,
@@ -188,14 +223,25 @@ fn fri_verifier_query_round<
 
     // old_eval is the last derived evaluation; it will be checked for consistency with its
     // committed "parent" value in the next iteration.
-    let mut old_eval = fri_combine_initial::<F, C, D>(
-        instance,
-        &round_proof.initial_trees_proof,
-        challenges.fri_alpha,
-        subgroup_x,
-        precomputed_reduced_evals,
-        params,
-    );
+    let mut old_eval = if let Some(challenges) = &challenges.affine {
+        affine::combine_initial::<F, C, D>(
+            instance,
+            &round_proof.initial_trees_proof,
+            openings,
+            subgroup_x,
+            &challenges.batch,
+            params,
+        )?
+    } else {
+        fri_combine_initial::<F, C, D>(
+            instance,
+            &round_proof.initial_trees_proof,
+            challenges.fri_alpha,
+            subgroup_x,
+            precomputed_reduced_evals.expect("powers FRI opening reductions"),
+            params,
+        )
+    };
 
     for (i, &arity_bits) in params.reduction_arity_bits.iter().enumerate() {
         let arity = 1 << arity_bits;
@@ -209,13 +255,23 @@ fn fri_verifier_query_round<
         ensure!(evals[x_index_within_coset] == old_eval);
 
         // Infer P(y) from {P(x)}_{x^arity=y}.
-        old_eval = compute_evaluation(
-            subgroup_x,
-            x_index_within_coset,
-            arity_bits,
-            evals,
-            challenges.fri_betas[i],
-        );
+        old_eval = if let Some(challenges) = &challenges.affine {
+            affine::compute_evaluation::<F, D>(
+                subgroup_x,
+                x_index_within_coset,
+                arity_bits,
+                evals,
+                &challenges.folds[i],
+            )
+        } else {
+            compute_evaluation(
+                subgroup_x,
+                x_index_within_coset,
+                arity_bits,
+                evals,
+                challenges.fri_betas[i],
+            )
+        };
 
         verify_merkle_proof_to_cap::<F, C::Hasher>(
             flatten(evals),

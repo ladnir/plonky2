@@ -218,6 +218,7 @@ where
                 config: CircuitConfig::default(),
                 fri_params: FriParams {
                     config: FriConfig {
+                        combiner: crate::fri::FriCombiner::Powers,
                         rate_bits: 0,
                         cap_height: 0,
                         proof_of_work_bits: 0,

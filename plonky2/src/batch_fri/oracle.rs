@@ -133,6 +133,10 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         fri_params: &FriParams,
         timing: &mut TimingTree,
     ) -> FriProof<F, C::Hasher, D> {
+        assert!(
+            fri_params.config.affine_batch_levels().is_none(),
+            "Batch FRI does not support the affine profile"
+        );
         assert_eq!(degree_bits.len(), instances.len());
         assert!(D > 1, "Not implemented for D=1.");
         let alpha = challenger.get_extension_challenge::<D>();
@@ -289,6 +293,7 @@ mod test {
         let reduction_arity_bits = vec![1, 2, 1];
         let fri_params = FriParams {
             config: FriConfig {
+                combiner: crate::fri::FriCombiner::Powers,
                 rate_bits: 1,
                 cap_height: 0,
                 proof_of_work_bits: 0,

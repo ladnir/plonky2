@@ -30,6 +30,10 @@ pub fn batch_fri_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
     fri_params: &FriParams,
     timing: &mut TimingTree,
 ) -> FriProof<F, C::Hasher, D> {
+    assert!(
+        fri_params.config.affine_batch_levels().is_none(),
+        "Batch FRI does not support the affine profile"
+    );
     let n = lde_polynomial_coeffs.len();
     assert_eq!(lde_polynomial_values[0].len(), n);
     // The polynomial vectors should be sorted by degree, from largest to smallest, with no duplicate degrees.
@@ -251,6 +255,7 @@ mod tests {
         let reduction_arity_bits = vec![1, 2, 1];
         let fri_params = FriParams {
             config: FriConfig {
+                combiner: crate::fri::FriCombiner::Powers,
                 rate_bits: 1,
                 cap_height: 5,
                 proof_of_work_bits: 0,
@@ -348,6 +353,7 @@ mod tests {
         let reduction_arity_bits = vec![1, 2, 1];
         let fri_params = FriParams {
             config: FriConfig {
+                combiner: crate::fri::FriCombiner::Powers,
                 rate_bits: 1,
                 cap_height: 5,
                 proof_of_work_bits: 0,

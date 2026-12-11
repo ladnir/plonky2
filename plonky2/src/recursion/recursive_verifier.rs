@@ -365,6 +365,7 @@ mod tests {
         let final_config = CircuitConfig {
             num_routed_wires: 37,
             fri_config: FriConfig {
+                combiner: crate::fri::FriCombiner::Powers,
                 rate_bits: 8,
                 cap_height: 0,
                 proof_of_work_bits: 20,

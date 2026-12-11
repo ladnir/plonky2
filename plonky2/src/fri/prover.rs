@@ -9,7 +9,7 @@ use plonky2_maybe_rayon::*;
 use crate::field::extension::{flatten, unflatten, Extendable};
 use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use crate::fri::proof::{FriInitialTreeProof, FriProof, FriQueryRound, FriQueryStep};
-use crate::fri::{FriConfig, FriParams};
+use crate::fri::{affine, FriConfig, FriParams};
 use crate::hash::hash_types::{RichField, NUM_HASH_OUT_ELTS};
 use crate::hash::hashing::PlonkyPermutation;
 use crate::hash::merkle_tree::MerkleTree;
@@ -34,7 +34,23 @@ pub fn fri_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const
     timing: &mut TimingTree,
 ) -> FriProof<F, C::Hasher, D> {
     let n = lde_polynomial_values.len();
-    assert_eq!(lde_polynomial_coeffs.len(), n);
+    let affine_schedule = if fri_params.config.affine_batch_levels().is_some() {
+        assert!(
+            final_poly_coeff_len.is_none() && max_num_query_steps.is_none(),
+            "affine FRI does not support variable-degree padding"
+        );
+        assert_eq!(n, fri_params.lde_size(), "affine FRI initial domain size");
+        let schedule = fri_params.degree_schedule();
+        assert_eq!(
+            lde_polynomial_coeffs.len(),
+            schedule[0],
+            "affine FRI initial degree bound"
+        );
+        Some(schedule)
+    } else {
+        assert_eq!(lde_polynomial_coeffs.len(), n);
+        None
+    };
 
     // Commit phase
     let (trees, final_coeffs) = timed!(
@@ -47,6 +63,7 @@ pub fn fri_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const
             fri_params,
             final_poly_coeff_len,
             max_num_query_steps,
+            affine_schedule.as_deref(),
         )
     );
 
@@ -88,12 +105,14 @@ fn fri_committed_trees<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
     fri_params: &FriParams,
     final_poly_coeff_len: Option<usize>,
     max_num_query_steps: Option<usize>,
+    affine_schedule: Option<&[usize]>,
 ) -> FriCommitedTrees<F, C, D> {
     let mut trees = Vec::with_capacity(fri_params.reduction_arity_bits.len());
 
     let mut shift = F::MULTIPLICATIVE_GROUP_GENERATOR;
-    for arity_bits in &fri_params.reduction_arity_bits {
+    for (round, arity_bits) in fri_params.reduction_arity_bits.iter().enumerate() {
         let arity = 1 << arity_bits;
+        let child_domain = values.len() / arity;
 
         reverse_index_bits_in_place(&mut values.values);
         let chunked_values = values
@@ -106,17 +125,30 @@ fn fri_committed_trees<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
         challenger.observe_cap(&tree.cap);
         trees.push(tree);
 
-        let beta = challenger.get_extension_challenge::<D>();
-        // P(x) = sum_{i<r} x^i * P_i(x^r) becomes sum_{i<r} beta^i * P_i(x).
-        coeffs = PolynomialCoeffs::new(
-            coeffs
-                .coeffs
-                .par_chunks_exact(arity)
-                .map(|chunk| reduce_with_powers(chunk, beta))
-                .collect::<Vec<_>>(),
-        );
         shift = shift.exp_u64(arity as u64);
-        values = coeffs.coset_fft(shift.into())
+        if let Some(schedule) = affine_schedule {
+            let levels = challenger.affine_fri_levels::<D>(*arity_bits);
+            coeffs = affine::fold_polynomial(coeffs, &levels);
+            assert_eq!(
+                coeffs.len(),
+                schedule[round + 1],
+                "affine FRI folded degree bound"
+            );
+            if round + 1 < fri_params.reduction_arity_bits.len() {
+                values = affine::evaluate_on_domain(&coeffs, child_domain, shift.into());
+            }
+        } else {
+            let beta = challenger.get_extension_challenge::<D>();
+            // P(x) = sum_{i<r} x^i * P_i(x^r) becomes sum_{i<r} beta^i * P_i(x).
+            coeffs = PolynomialCoeffs::new(
+                coeffs
+                    .coeffs
+                    .par_chunks_exact(arity)
+                    .map(|chunk| reduce_with_powers(chunk, beta))
+                    .collect::<Vec<_>>(),
+            );
+            values = coeffs.coset_fft(shift.into());
+        }
     }
 
     // When verifying this proof in a circuit with a different number of query steps,
@@ -131,10 +163,12 @@ fn fri_committed_trees<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
         }
     }
 
-    // The coefficients being removed here should always be zero.
-    coeffs
-        .coeffs
-        .truncate(coeffs.len() >> fri_params.config.rate_bits);
+    if affine_schedule.is_none() {
+        // The coefficients being removed here should always be zero.
+        coeffs
+            .coeffs
+            .truncate(coeffs.len() >> fri_params.config.rate_bits);
+    }
 
     challenger.observe_extension_elements(&coeffs.coeffs);
     // When verifying this proof in a circuit with a different final polynomial length,

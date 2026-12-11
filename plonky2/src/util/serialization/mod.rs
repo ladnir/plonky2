@@ -28,7 +28,7 @@ use crate::fri::proof::{
     FriProof, FriProofTarget, FriQueryRound, FriQueryRoundTarget, FriQueryStep, FriQueryStepTarget,
 };
 use crate::fri::reduction_strategies::FriReductionStrategy;
-use crate::fri::{FriConfig, FriParams};
+use crate::fri::{FriCombiner, FriConfig, FriParams};
 use crate::gadgets::polynomial::PolynomialCoeffsExtTarget;
 use crate::gates::gate::GateRef;
 use crate::gates::lookup::Lookup;
@@ -637,13 +637,31 @@ pub trait Read {
     }
 
     fn read_fri_config(&mut self) -> IoResult<FriConfig> {
-        let rate_bits = self.read_usize()?;
+        let mut header_bytes = [0; size_of::<u64>()];
+        self.read_exact(&mut header_bytes)?;
+        let header = u64::from_le_bytes(header_bytes);
+        let (rate_bits, combiner) = if header == u64::MAX {
+            if self.read_u8()? != 1 {
+                return Err(IoError);
+            }
+            let batch_levels = self.read_u8()? as usize;
+            if !(1..=16).contains(&batch_levels) {
+                return Err(IoError);
+            }
+            (self.read_usize()?, FriCombiner::Affine { batch_levels })
+        } else {
+            (
+                usize::try_from(header).map_err(|_| IoError)?,
+                FriCombiner::Powers,
+            )
+        };
         let cap_height = self.read_usize()?;
         let num_query_rounds = self.read_usize()?;
         let proof_of_work_bits = self.read_u32()?;
         let reduction_strategy = self.read_fri_reduction_strategy()?;
 
         Ok(FriConfig {
+            combiner,
             rate_bits,
             cap_height,
             num_query_rounds,
@@ -682,12 +700,16 @@ pub trait Read {
         let degree_bits = self.read_usize()?;
         let hiding = self.read_bool()?;
 
-        Ok(FriParams {
+        let params = FriParams {
             config,
             reduction_arity_bits,
             degree_bits,
             hiding,
-        })
+        };
+        if !params.is_valid_affine_profile() {
+            return Err(IoError);
+        }
+        Ok(params)
     }
 
     fn read_gate<F: RichField + Extendable<D>, const D: usize>(
@@ -752,6 +774,18 @@ pub trait Read {
     ) -> IoResult<CommonCircuitData<F, D>> {
         let config = self.read_circuit_config()?;
         let fri_params = self.read_fri_params()?;
+        if (config.fri_config.affine_batch_levels().is_some()
+            || fri_params.config.affine_batch_levels().is_some())
+            && (config.fri_config != fri_params.config
+                || config.zero_knowledge != fri_params.hiding
+                || !fri_params
+                    .degree_bits
+                    .checked_add(fri_params.config.rate_bits)
+                    .is_some_and(|bits| bits <= F::TWO_ADICITY)
+                || !fri_params.is_valid_affine_profile())
+        {
+            return Err(IoError);
+        }
 
         let selectors_info = self.read_selectors_info()?;
         let quotient_degree_factor = self.read_usize()?;
@@ -793,6 +827,10 @@ pub trait Read {
             num_lookup_selectors,
             luts,
         };
+
+        if !common_data.affine_fri_batch_fits() {
+            return Err(IoError);
+        }
 
         for _ in 0..gates_len {
             let gate = self.read_gate::<F, D>(gate_serializer, &common_data)?;
@@ -1654,6 +1692,7 @@ pub trait Write {
 
     fn write_fri_config(&mut self, config: &FriConfig) -> IoResult<()> {
         let FriConfig {
+            combiner,
             rate_bits,
             cap_height,
             num_query_rounds,
@@ -1661,6 +1700,14 @@ pub trait Write {
             reduction_strategy,
         } = &config;
 
+        if let FriCombiner::Affine { batch_levels } = combiner {
+            if !(1..=16).contains(batch_levels) {
+                return Err(IoError);
+            }
+            self.write_all(&u64::MAX.to_le_bytes())?;
+            self.write_u8(1)?;
+            self.write_u8(*batch_levels as u8)?;
+        }
         self.write_usize(*rate_bits)?;
         self.write_usize(*cap_height)?;
         self.write_usize(*num_query_rounds)?;

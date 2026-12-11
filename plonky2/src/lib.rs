@@ -21,5 +21,8 @@ pub mod plonk;
 pub mod recursion;
 pub mod util;
 
+#[cfg(feature = "std")]
+pub mod terminal_zk;
+
 #[cfg(test)]
 mod lookup_test;

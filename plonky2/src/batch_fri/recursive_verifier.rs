@@ -31,6 +31,10 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     ) where
         C::Hasher: AlgebraicHasher<F>,
     {
+        assert!(
+            params.config.affine_batch_levels().is_none() && challenges.affine.is_none(),
+            "Batch FRI does not support the affine profile"
+        );
         if let Some(max_arity_bits) = params.max_arity_bits() {
             self.check_recursion_config(max_arity_bits);
         }

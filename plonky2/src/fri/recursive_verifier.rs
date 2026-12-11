@@ -56,6 +56,77 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         self.interpolate_coset(interpolation_gate, coset_start, &evals, beta)
     }
 
+    /// Reduce pairs with g + (u + nu*x)*(f + theta*g). Both weights are shared
+    /// across the level, including across pairs of the initial opening batch.
+    fn reduce_affine_fri_values(
+        &mut self,
+        mut values: &mut [ExtensionTarget<D>],
+        x: Target,
+        levels: &[[ExtensionTarget<D>; 3]],
+    ) -> ExtensionTarget<D> {
+        assert_eq!(values.len(), 1 << levels.len());
+        let one = self.one_extension();
+        for &[theta, u, nu] in levels {
+            let left = self.scalar_mul_add_extension(x, nu, u);
+            let right = self.mul_add_extension(theta, left, one);
+            let pairs = values.len() / 2;
+            for i in 0..pairs {
+                let weighted_right = self.mul_extension(right, values[2 * i + 1]);
+                values[i] = self.mul_add_extension(left, values[2 * i], weighted_right);
+            }
+            values = &mut values[..pairs];
+        }
+        values[0]
+    }
+
+    fn fri_affine_fold(
+        &mut self,
+        x: Target,
+        y: Target,
+        within_coset_bits: &[BoolTarget],
+        evals: &[ExtensionTarget<D>],
+        levels: &[[ExtensionTarget<D>; 3]],
+    ) -> ExtensionTarget<D> {
+        let arity_bits = within_coset_bits.len();
+        let arity = 1 << arity_bits;
+        debug_assert_eq!(evals.len(), arity);
+        debug_assert_eq!(levels.len(), arity_bits);
+
+        // The Merkle leaf already orders the evaluations by bit-reversed
+        // exponents. The iterative inverse FFT consumes that order and emits
+        // monomial coefficients for P(coset_start * X) in natural order.
+        let generator = F::primitive_root_of_unity(arity_bits);
+        let inverse_generator = generator.inverse();
+        let mut coeffs = evals.to_vec();
+        for layer in 1..=arity_bits {
+            let half = 1 << (layer - 1);
+            let root = inverse_generator.exp_u64((arity >> layer) as u64);
+            let mut twiddle = F::ONE;
+            for j in 0..half {
+                for block in coeffs.chunks_exact_mut(2 * half) {
+                    let even = block[j];
+                    let odd = block[j + half];
+                    block[j] = self.mul_const_add_extension(twiddle, odd, even);
+                    block[j + half] = self.mul_const_add_extension(-twiddle, odd, even);
+                }
+                twiddle *= root;
+            }
+        }
+
+        // x = coset_start * generator^rev(within_coset_index).
+        let offset = self.exp_from_bits_const_base(generator, within_coset_bits.iter().rev());
+        let inverse_x = self.inverse(x);
+        let inverse_start = self.mul(offset, inverse_x);
+        let norm = F::from_canonical_usize(arity).inverse();
+        coeffs[0] = self.mul_const_extension(norm, coeffs[0]);
+        let mut scale = self.constant(norm);
+        for coeff in &mut coeffs[1..] {
+            scale = self.mul(scale, inverse_start);
+            *coeff = self.scalar_mul_ext(scale, *coeff);
+        }
+        self.reduce_affine_fri_values(&mut coeffs, y, levels)
+    }
+
     /// Make sure we have enough wires and routed wires to do the FRI checks efficiently. This check
     /// isn't required -- without it we'd get errors elsewhere in the stack -- but just gives more
     /// helpful errors.
@@ -92,6 +163,19 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         );
     }
 
+    fn check_affine_recursion_config(&self, params: &FriParams) {
+        let selection_bits = params
+            .max_arity_bits()
+            .unwrap_or_default()
+            .max(params.config.cap_height);
+        let random_access = RandomAccessGate::<F, D>::new_from_config(&self.config, selection_bits);
+        assert!(
+            random_access.num_copies != 0,
+            "Not enough wires for affine FRI random access with 2^{} entries",
+            selection_bits,
+        );
+    }
+
     pub(crate) fn fri_verify_proof_of_work(
         &mut self,
         fri_pow_response: Target,
@@ -114,7 +198,50 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     ) where
         C::Hasher: AlgebraicHasher<F>,
     {
-        if let Some(max_arity_bits) = params.max_arity_bits() {
+        let affine_batch_levels = params.config.affine_batch_levels();
+        assert_eq!(
+            challenges.affine.as_ref().map(|affine| affine.batch.len()),
+            affine_batch_levels
+        );
+        if let Some(affine) = &challenges.affine {
+            // These lengths are determined when the challenges are allocated.
+            assert!(affine
+                .folds
+                .iter()
+                .map(Vec::len)
+                .eq(params.reduction_arity_bits.iter().copied()));
+            assert_eq!(proof.final_poly.len(), params.final_poly_len());
+            assert_eq!(
+                proof.query_round_proofs.len(),
+                params.config.num_query_rounds
+            );
+            assert_eq!(
+                challenges.fri_query_indices.len(),
+                params.config.num_query_rounds
+            );
+            assert_eq!(
+                proof.commit_phase_merkle_caps.len(),
+                params.reduction_arity_bits.len()
+            );
+            assert_eq!(initial_merkle_caps.len(), instance.oracles.len());
+            let cap_width = 1 << params.config.cap_height;
+            assert!(initial_merkle_caps
+                .iter()
+                .chain(&proof.commit_phase_merkle_caps)
+                .all(|cap| cap.0.len() == cap_width));
+            for round in &proof.query_round_proofs {
+                assert_eq!(
+                    round.initial_trees_proof.evals_proofs.len(),
+                    initial_merkle_caps.len()
+                );
+                assert!(round
+                    .steps
+                    .iter()
+                    .map(|step| step.evals.len())
+                    .eq(params.reduction_arity_bits.iter().map(|&bits| 1 << bits)));
+            }
+            self.check_affine_recursion_config(params);
+        } else if let Some(max_arity_bits) = params.max_arity_bits() {
             self.check_recursion_config(max_arity_bits);
         }
 
@@ -140,15 +267,17 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             "Number of query rounds does not match config."
         );
 
-        let precomputed_reduced_evals = with_context!(
-            self,
-            "precompute reduced evaluations",
-            PrecomputedReducedOpeningsTarget::from_os_and_alpha(
-                openings,
-                challenges.fri_alpha,
-                self
+        let precomputed_reduced_evals = affine_batch_levels.is_none().then(|| {
+            with_context!(
+                self,
+                "precompute reduced evaluations",
+                PrecomputedReducedOpeningsTarget::from_os_and_alpha(
+                    openings,
+                    challenges.fri_alpha,
+                    self
+                )
             )
-        );
+        });
 
         for (i, round_proof) in proof.query_round_proofs.iter().enumerate() {
             // To minimize noise in our logs, we will only record a context for a single FRI query.
@@ -168,7 +297,8 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
                 self.fri_verifier_query_round::<C>(
                     instance,
                     challenges,
-                    &precomputed_reduced_evals,
+                    openings,
+                    precomputed_reduced_evals.as_ref(),
                     initial_merkle_caps,
                     proof,
                     challenges.fri_query_indices[i],
@@ -200,6 +330,10 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     ) where
         C::Hasher: AlgebraicHasher<F>,
     {
+        assert!(
+            params.config.affine_batch_levels().is_none() && challenges.affine.is_none(),
+            "Affine FRI does not support recursive verification with multiple degree bits"
+        );
         if let Some(max_arity_bits) = params.max_arity_bits() {
             self.check_recursion_config(max_arity_bits);
         }
@@ -375,11 +509,48 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         sum
     }
 
+    fn fri_combine_initial_affine(
+        &mut self,
+        instance: &FriInstanceInfoTarget<D>,
+        proof: &FriInitialTreeProofTarget,
+        openings: &FriOpeningsTarget<D>,
+        subgroup_x: Target,
+        levels: &[[ExtensionTarget<D>; 3]],
+        params: &FriParams,
+    ) -> ExtensionTarget<D> {
+        let width = 1 << levels.len();
+        let mut values = Vec::with_capacity(width);
+        let x = self.convert_to_ext(subgroup_x);
+        assert_eq!(instance.batches.len(), openings.batches.len());
+        for (batch, opening_batch) in instance.batches.iter().zip(&openings.batches) {
+            assert_eq!(batch.polynomials.len(), opening_batch.values.len());
+            if batch.polynomials.is_empty() {
+                continue;
+            }
+            let denominator = self.sub_extension(x, batch.point);
+            let inverse = self.inverse_extension(denominator);
+            for (poly, &opening) in batch.polynomials.iter().zip(&opening_batch.values) {
+                let salted = params.hiding && instance.oracles[poly.oracle_index].blinding;
+                let eval = proof.unsalted_eval(poly.oracle_index, poly.polynomial_index, salted);
+                let eval = self.convert_to_ext(eval);
+                let difference = self.sub_extension(eval, opening);
+                values.push(self.mul_extension(difference, inverse));
+            }
+        }
+        assert!(
+            values.len() <= width,
+            "Affine FRI batch does not fit its configured width"
+        );
+        values.resize(width, self.zero_extension());
+        self.reduce_affine_fri_values(&mut values, subgroup_x, levels)
+    }
+
     fn fri_verifier_query_round<C: GenericConfig<D, F = F>>(
         &mut self,
         instance: &FriInstanceInfoTarget<D>,
         challenges: &FriChallengesTarget<D>,
-        precomputed_reduced_evals: &PrecomputedReducedOpeningsTarget<D>,
+        openings: &FriOpeningsTarget<D>,
+        precomputed_reduced_evals: Option<&PrecomputedReducedOpeningsTarget<D>>,
         initial_merkle_caps: &[MerkleCapTarget],
         proof: &FriProofTarget<D>,
         x_index: Target,
@@ -420,18 +591,27 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
 
         // old_eval is the last derived evaluation; it will be checked for consistency with its
         // committed "parent" value in the next iteration.
-        let mut old_eval = with_context!(
-            self,
-            "combine initial oracles",
-            self.fri_combine_initial(
-                instance,
-                &round_proof.initial_trees_proof,
-                challenges.fri_alpha,
-                subgroup_x,
-                precomputed_reduced_evals,
-                params,
-            )
-        );
+        let affine = challenges.affine.as_ref();
+        let mut old_eval = with_context!(self, "combine initial oracles", {
+            match affine {
+                Some(affine) => self.fri_combine_initial_affine(
+                    instance,
+                    &round_proof.initial_trees_proof,
+                    openings,
+                    subgroup_x,
+                    &affine.batch,
+                    params,
+                ),
+                None => self.fri_combine_initial(
+                    instance,
+                    &round_proof.initial_trees_proof,
+                    challenges.fri_alpha,
+                    subgroup_x,
+                    precomputed_reduced_evals.expect("missing openings reduction for powers FRI"),
+                    params,
+                ),
+            }
+        });
 
         for (i, &arity_bits) in params.reduction_arity_bits.iter().enumerate() {
             let evals = &round_proof.steps[i].evals;
@@ -446,17 +626,25 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             self.connect_extension(new_eval, old_eval);
 
             // Infer P(y) from {P(x)}_{x^arity=y}.
-            old_eval = with_context!(
-                self,
-                "infer evaluation using interpolation",
-                self.compute_evaluation(
-                    subgroup_x,
-                    x_index_within_coset_bits,
-                    arity_bits,
-                    evals,
-                    challenges.fri_betas[i],
-                )
-            );
+            let next_x = affine.map(|_| self.exp_power_of_2(subgroup_x, arity_bits));
+            old_eval = with_context!(self, "infer evaluation using interpolation", {
+                match (affine, next_x) {
+                    (Some(affine), Some(y)) => self.fri_affine_fold(
+                        subgroup_x,
+                        y,
+                        x_index_within_coset_bits,
+                        evals,
+                        &affine.folds[i],
+                    ),
+                    _ => self.compute_evaluation(
+                        subgroup_x,
+                        x_index_within_coset_bits,
+                        arity_bits,
+                        evals,
+                        challenges.fri_betas[i],
+                    ),
+                }
+            });
 
             with_context!(
                 self,
@@ -471,7 +659,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             );
 
             // Update the point x to x^arity.
-            subgroup_x = self.exp_power_of_2(subgroup_x, arity_bits);
+            subgroup_x = next_x.unwrap_or_else(|| self.exp_power_of_2(subgroup_x, arity_bits));
 
             x_index_bits = coset_index_bits;
         }
@@ -755,5 +943,94 @@ impl<const D: usize> PrecomputedReducedOpeningsTarget<D> {
         Self {
             reduced_openings_at_point,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::*;
+    use crate::field::extension::FieldExtension;
+    use crate::field::goldilocks_field::GoldilocksField;
+    use crate::field::types::Field;
+    use crate::iop::witness::{PartialWitness, WitnessWrite};
+    use crate::plonk::circuit_data::CircuitConfig;
+    use crate::plonk::config::PoseidonGoldilocksConfig;
+    use crate::util::reverse_bits;
+
+    #[test]
+    fn affine_fold_target_matches_residue_coefficients() -> Result<()> {
+        type F = GoldilocksField;
+        const D: usize = 2;
+        type E = <F as Extendable<D>>::Extension;
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let mut witness = PartialWitness::new();
+        let mut expected = Vec::new();
+
+        for (arity_bits, within_index) in [(3, 3), (4, 11)] {
+            let arity = 1 << arity_bits;
+            let start = F::from_canonical_u64(5);
+            let generator = F::primitive_root_of_unity(arity_bits);
+            let coefficients = (0..arity)
+                .map(|i| {
+                    E::from_basefield_array([
+                        F::from_canonical_usize(i + 1),
+                        F::from_canonical_usize(2 * i + 7),
+                    ])
+                })
+                .collect::<Vec<_>>();
+
+            let evals = builder.add_virtual_extension_targets(arity);
+            for (index, &target) in evals.iter().enumerate() {
+                let point = start * generator.exp_u64(reverse_bits(index, arity_bits) as u64);
+                let value = coefficients
+                    .iter()
+                    .rev()
+                    .fold(E::ZERO, |acc, &coefficient| {
+                        acc * <E as FieldExtension<D>>::from_basefield(point) + coefficient
+                    });
+                witness.set_extension_target(target, value)?;
+            }
+            let x = builder.add_virtual_target();
+            witness.set_target(
+                x,
+                start * generator.exp_u64(reverse_bits(within_index, arity_bits) as u64),
+            )?;
+            let index = builder.add_virtual_target();
+            witness.set_target(index, F::from_canonical_usize(within_index))?;
+            let bits = builder.split_le(index, arity_bits);
+            let y = builder.exp_power_of_2(x, arity_bits);
+
+            let mut levels = Vec::new();
+            let mut words = coefficients;
+            let child_point = <E as FieldExtension<D>>::from_basefield(start.exp_u64(arity as u64));
+            for i in 0..arity_bits {
+                let challenges = core::array::from_fn(|j| {
+                    E::from_basefield_array([
+                        F::from_canonical_usize(3 * i + j + 2),
+                        F::from_canonical_usize(i + 2 * j + 3),
+                    ])
+                });
+                let targets = core::array::from_fn(|_| builder.add_virtual_extension_target());
+                for (&target, &value) in targets.iter().zip(&challenges) {
+                    witness.set_extension_target(target, value)?;
+                }
+                levels.push(targets);
+                let [theta, u, nu] = challenges;
+                words = words
+                    .chunks_exact(2)
+                    .map(|pair| pair[1] + (u + nu * child_point) * (pair[0] + theta * pair[1]))
+                    .collect();
+            }
+            let result = builder.fri_affine_fold(x, y, &bits, &evals, &levels);
+            builder.register_public_inputs(&result.0);
+            expected.extend(<E as FieldExtension<D>>::to_basefield_array(&words[0]));
+        }
+
+        let circuit = builder.build::<PoseidonGoldilocksConfig>();
+        let proof = circuit.prove(witness)?;
+        assert_eq!(proof.public_inputs, expected);
+        circuit.verify(proof)
     }
 }
